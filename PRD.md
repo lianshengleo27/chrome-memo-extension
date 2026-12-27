@@ -1,9 +1,9 @@
 # Product Requirements Document (PRD) — Quick Sticky Notes
 
-- **Version:** `0.2.0`
+- **Version:** `0.3.0`
 - **Platform:** Chrome & Microsoft Edge (Manifest V3)
 - **Stack:** Vanilla HTML / CSS / JS (zero build step, zero runtime dependencies)
-- **Permissions:** `["storage"]` only (no host permissions, no background service worker)
+- **Permissions:** `["storage"]` + `host_permissions: ["https://api.github.com/*"]` (background service worker: `background.js`)
 - **Status:** Implemented & verified
 
 ---
@@ -16,12 +16,11 @@
 1. **Instant capture** — Zero-loading popup with live WYSIWYG Markdown rendering.
 2. **Low-friction formatting** — One-click Slack/Notion-style toolbar *and* inline/block Markdown typing shortcuts.
 3. **Structured multi-note workspace** — Folder tabs, each holding 3 note slots with 1–3 visible side-by-side.
-4. **Automatic sync** — Local-first persistence with debounced cross-device sync via `chrome.storage.sync`.
-5. **Maintainability** — Strictly decoupled modules (`sync.js`, `markdown.js`, `editor.js`, `popup.js`) so future features can be added without breaking existing behavior.
+4. **Automatic cross-device sync** — Local-first persistence with private **GitHub Gist** sync (`quick-sticky-notes.json`), working across PCs and across Chrome ↔ Edge regardless of unpacked Extension ID.
+5. **Maintainability** — Strictly decoupled modules (`sync.js`, `background.js`, `markdown.js`, `editor.js`, `popup.js`) so future features can be added without breaking existing behavior.
 
-### Explicit Non-Goals (Out of Scope for v0.2)
-- User accounts, login flows, or server hosting (by design; see Section 8 for future sync adapters).
-- Cross-browser sync directly between Chrome and Edge (`chrome.storage.sync` is scoped per browser ecosystem).
+### Explicit Non-Goals (Out of Scope for v0.3)
+- Self-hosted servers, OAuth servers, or third-party user accounts.
 - Dark mode toggle, JSON export/import backup, or compact/expanded preset toggle (explicitly excluded by user).
 - Content scripts or floating sticky notes injected into web pages.
 - Nested Markdown lists or multi-line block elements inside a single list item.
@@ -44,9 +43,9 @@
 | **F10** | **Per-note hover/focus tools** | Floating toolbar per column: 6-color pastel swatch popover (`paper`, `yellow`, `green`, `blue`, `pink`, `slate`), 1-click Copy as Markdown, and 2-click Clear note confirmation. | `popup.js`, `popup.css` |
 | **F11** | **Global search popover** | Searches derived titles, note content, and folder names across all folders (`Ctrl/Cmd+F`). Arrow keys + Enter navigate; selecting a hidden note automatically makes its slot visible, switches folders, and focuses it. | `popup.js` |
 | **F12** | **Resizable popup & pop-out window** | Custom drag handles on `left`, `right`, `bottom`, `bottom-left`, and `bottom-right` edges using screen coordinates + `rAF`. Clamped to `380×300`–`800×600` (default `680×480`). Saved synchronously in `localStorage` to prevent resize flash. Pop-out button opens `popup.html?view=window` as an OS-resizable window with no size cap. | `popup.js`, `popup.css` |
-| **F13** | **Offline-first sync & status bar** | Every edit writes to `chrome.storage.local` immediately, then batches/debounces writes to `chrome.storage.sync` (`1500 ms`). Uses LWW merge (`updatedAt || deletedAt`) and 30-day soft-delete tombstones. Footer shows live sync dot/status, transient toast, and focused note size (`X / 8 KB`). | `sync.js`, `popup.js` |
-| **F14** | **Live remote updates** | Listens to `chrome.storage.onChanged` (`area === "sync"`). Updates background notes/folders immediately; defers updates to a currently focused editor via `staleNoteIds` until `blur` so the caret never jumps. | `sync.js`, `popup.js` |
-| **F15** | **v0.1 → v0.2 migration** | Orphan notes carrying a legacy `title` property are converted (`# title\ncontent`, `title` deleted) and grouped into folders of 3 automatically. First run seeds `Folder 1` with a welcome note. | `popup.js` |
+| **F13** | **Offline-first GitHub Gist sync & UI** | Every edit writes to `chrome.storage.local` immediately, marks `pendingPush`, and debounces a background sync (`2000 ms`) via `background.js` (also flushed on popup disconnect via runtime port). Uses conditional ETag (`If-None-Match` / `304`), LWW merge (`updatedAt || deletedAt`), and 30-day soft-delete tombstones. Cloud icon + clickable footer pill open the **GitHub Gist Sync** popover (`Connect & Sync`, auto-discovery, `Sync Now`, `Disconnect`). Footer shows live dot/status, toast, and focused note size. | `sync.js`, `background.js`, `popup.html`, `popup.js` |
+| **F14** | **Live local & multi-window updates** | Listens to `chrome.storage.onChanged` (`area === "local"`). Reflects background sync merges and multi-window edits immediately; defers updates to a currently focused editor via `staleNoteIds` until `blur` so the caret never jumps. | `sync.js`, `popup.js` |
+| **F15** | **v0.1/v0.2 upgrade & welcome-seed safety** | First launch after v0.2 performs a one-time read-only copy from `chrome.storage.sync` if local storage is empty. Legacy orphan notes with a `title` property are converted into folders of 3. First-run welcome folder is tracked with `ui_welcome_seed_id` (not pushed until edited) and automatically replaced when connecting to a Gist that already has folders. | `sync.js`, `popup.js` |
 
 ### Keyboard Shortcuts Reference
 
@@ -74,35 +73,40 @@ Scripts are loaded in strict dependency order inside `popup.html`:
 ```mermaid
 flowchart LR
   UI["popup.html / popup.css"] --> Controller["popup.js (App Controller)"]
-  Controller --> Store["sync.js (window.NoteStore)"]
+  Controller --> Store["sync.js (globalThis.NoteStore)"]
   Controller --> Editor["editor.js (window.RichEditor)"]
   Controller --> MD["markdown.js (window.MarkdownLite)"]
   Editor --> MD
+  Controller -. "port / sendMessage" .-> BG["background.js (Service Worker)"]
+  BG --> Store
   Store --> Local["chrome.storage.local"]
-  Store --> Sync["chrome.storage.sync"]
+  Store --> Gist["GitHub Gist API (api.github.com)"]
   Controller --> Prefs["localStorage (qsn_popup_size)"]
 ```
 
 ### Repository Structure
 ```text
 chrome-memo-extension/
-├── manifest.json          # MV3 config, version, storage permission, _execute_action
-├── popup.html             # Semantic shell: tab bar, popovers, toolbar, grid, footer, handles
-├── popup.css              # Design tokens, pastel note themes, task checkbox CSS, resize handles
-├── sync.js                # Storage & sync adapter (local-first + chrome.storage.sync)
+├── manifest.json          # MV3 config, version, storage & GitHub API permissions, service worker
+├── background.js          # MV3 service worker hosting background Gist sync & popup-close flush
+├── popup.html             # Semantic shell: tab bar, popovers (incl. Sync), toolbar, grid, footer
+├── popup.css              # Design tokens, sync popover, pastel note themes, task checkbox CSS
+├── sync.js                # Universal storage & private GitHub Gist sync engine
 ├── markdown.js            # XSS-safe Markdown <-> HTML converter + deriveTitle
 ├── editor.js              # contenteditable behavior, formatting commands, live shortcuts
 ├── popup.js               # State, folders, popovers, migration, resize, sync orchestration
 ├── icons/                 # 16px, 48px, 128px PNG extension icons
-├── tests/roundtrip.html   # Automated Markdown round-trip, DOM, and XSS tests
-├── README.md              # User install/reload guide & shortcuts
+├── tests/
+│   ├── roundtrip.html     # Automated Markdown round-trip, DOM, and XSS tests
+│   └── sync-gist.html     # Automated GitHub Gist sync, merge, tombstone, and error tests
+├── README.md              # User install, GitHub token setup, reload guide & shortcuts
 └── PRD.md                 # This document
 ```
 
 ### Public Module Contracts
-- **`window.NoteStore` (`sync.js`)**
-  - Constants: `NOTE_PREFIX`, `FOLDER_PREFIX`, `META_KEY`, `SYNC_ITEM_LIMIT`, `SYNC_TOTAL_LIMIT`
-  - Methods: `createNote`, `createFolder`, `loadAll`, `saveLocal`, `pushToSync`, `deleteRecords`, `saveActiveFolderId`, `saveMeta`, `getRecordByteSize`, `getSyncBytesUsed`, `subscribeRemoteChanges`, `isNoteKey`, `isFolderKey`
+- **`globalThis.NoteStore` (`sync.js`)**
+  - Constants: `NOTE_PREFIX`, `FOLDER_PREFIX`, `META_KEY`, `GIST_CONFIG_KEY`, `WELCOME_SEED_KEY`, `GIST_FILENAME`
+  - Methods: `createNote`, `createFolder`, `loadLocal`, `saveLocal`, `deleteRecords`, `saveActiveFolderId`, `saveMeta`, `setWelcomeSeedId`, `clearWelcomeSeedId`, `getGistConfig`, `getRecordByteSize`, `syncWithGist`, `connectGist`, `disconnectGist`, `requestSync`, `requestConnect`, `subscribeLocalChanges`, `isNoteKey`, `isFolderKey`
 - **`window.MarkdownLite` (`markdown.js`)**
   - Methods: `render(md)`, `htmlToMarkdown(rootEl)`, `deriveTitle(note)`, `escapeHtml(str)`
 - **`window.RichEditor` (`editor.js`)**
@@ -147,14 +151,26 @@ chrome-memo-extension/
 Automatically pruned from both `local` and `sync` after `30 days` (`TOMBSTONE_TTL_MS`).
 
 ### Settings & Device-Local State
-- **`meta`** (`local` + `sync`): `{ fontSize: "sm" | "md" | "lg", updatedAt: number }`
+- **`meta`** (`local` + Gist JSON): `{ fontSize: "sm" | "md" | "lg", updatedAt: number }`
+- **`gist_config`** (`local` only — **never uploaded to Gist**): `{ token, gistId, etag, gistUrl, lastSyncedAt, pendingPush, lastError }`
+- **`ui_welcome_seed_id`** (`local` only): ID of untouched default `Folder 1` (deleted on first user edit or when connecting to an existing Gist with folders)
 - **`ui_active_folder_id`** (`local` only): active folder ID string (each laptop keeps its own last-viewed folder)
 - **`localStorage["qsn_popup_size"]`** (device only): `{ w: number, h: number }` (read synchronously before async init to prevent flash)
 
-### Quota & Rate-Limit Constants
-- Per-item sync limit: **8,192 bytes** (`QUOTA_BYTES_PER_ITEM`) — measured on `JSON.stringify({ [key]: value })` using `TextEncoder`
-- Total sync limit: **102,400 bytes** (`QUOTA_BYTES`)
-- Debounce window: **1,500 ms** single batched flush (`chrome.storage.sync.set`) to stay well under the 120 writes/min and 1,800 writes/hour browser limits
+### Remote Gist Payload (`quick-sticky-notes.json`)
+```json
+{
+  "schemaVersion": 2,
+  "meta": { "fontSize": "md", "updatedAt": 1735100000000 },
+  "folders": { "<id>": { "...": "..." } },
+  "notes": { "<id>": { "...": "..." } }
+}
+```
+
+### Sync Timing & Conflict Rules
+- Debounce window: **2,000 ms** (`SYNC_DEBOUNCE_MS`) triggered through `background.js` (also flushed on popup disconnect port event)
+- Conditional requests: stores response `ETag` and sends `If-None-Match` on `GET /gists/:id` to skip downloads/merges on `304 Not Modified`
+- Conflict resolution: last-write-wins per record (`updatedAt || deletedAt`); remote wins exact ties for deterministic convergence
 
 ---
 
@@ -204,20 +220,24 @@ Node.js is not assumed to be installed in this environment. Run these three chec
 
 1. **JS Syntax Check (JavaScriptCore):**
    ```sh
-   for f in sync.js markdown.js editor.js popup.js; do
+   for f in sync.js background.js markdown.js editor.js popup.js; do
      echo -n "$f: "
      osascript -l JavaScript -e "ObjC.import('Foundation'); var s=\$.NSString.stringWithContentsOfFileEncodingError('/Users/liansheng/antigravity-project/chrome-memo-extension/$f',4,null).js; new Function(s); 'ok'"
    done
    ```
-   Expected: `ok` for all four files.
+   Expected: `ok` for all five files.
 
-2. **Markdown Round-Trip & XSS Suite (Headless Edge):**
+2. **Markdown Round-Trip & Gist Sync Suites (Headless Edge):**
    ```sh
    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" \
      --headless=new --disable-gpu --allow-file-access-from-files \
      --dump-dom file:///Users/liansheng/antigravity-project/chrome-memo-extension/tests/roundtrip.html
+
+   "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" \
+     --headless=new --disable-gpu --allow-file-access-from-files \
+     --dump-dom file:///Users/liansheng/antigravity-project/chrome-memo-extension/tests/sync-gist.html
    ```
-   Expected: `<title>ALL PASS</title>` with zero `FAIL` entries.
+   Expected: `<title>ALL PASS</title>` with zero `FAIL` entries for both suites.
 
 3. **Manifest & Asset Integrity (Python):**
    Verify `manifest.json` is valid MV3 JSON, `permissions` matches expectations, icons exist and are non-empty, and all `src`/`href` entries in `popup.html` resolve to files in the expected load order.

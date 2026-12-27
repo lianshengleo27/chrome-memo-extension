@@ -13,6 +13,12 @@
       <div class="tabs-scroll" id="folder-tabs" role="tablist" aria-label="Folders"></div>
       <button class="tab-btn tab-add" id="folder-menu-btn" type="button" title="Add or delete folder" aria-haspopup="menu" aria-expanded="false">+/−</button>
       <div class="tab-actions">
+        <button class="tab-icon-btn sync-trigger-btn" id="sync-btn" type="button" title="GitHub Gist Sync" aria-label="GitHub Gist Sync" aria-haspopup="dialog" aria-expanded="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M4.2 12.2h7.4a2.6 2.6 0 0 0 .4-5.16A3.7 3.7 0 0 0 4.9 6.1a2.9 2.9 0 0 0-.7 6.1z" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/>
+          </svg>
+          <span class="sync-badge" id="sync-badge" data-state="unconfigured" aria-hidden="true"></span>
+        </button>
         <button class="tab-icon-btn" id="search-btn" type="button" title="Search all notes (Ctrl/Cmd+F)" aria-label="Search notes">
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
             <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.6"/>
@@ -65,6 +71,49 @@
     <div class="popover-menu" id="folder-menu" role="menu" hidden>
       <button type="button" class="menu-item" id="new-folder-btn" role="menuitem">+ New folder</button>
       <button type="button" class="menu-item danger" id="delete-folder-btn" role="menuitem">− Delete folder</button>
+    </div>
+
+    <!-- GitHub Gist Sync Popover -->
+    <div class="sync-panel" id="sync-panel" role="dialog" aria-label="GitHub Gist Sync" hidden>
+      <div class="sync-panel-header">
+        <span class="sync-panel-title">GitHub Gist Sync</span>
+        <span class="sync-pill" id="sync-pill" data-state="unconfigured">Not connected</span>
+      </div>
+
+      <form class="sync-form" id="sync-form" autocomplete="off">
+        <p class="sync-help">
+          Sync across PCs and browsers using a private Gist.
+          <a href="https://github.com/settings/tokens" target="_blank" rel="noopener noreferrer">Create GitHub token ↗</a>
+          (Classic: <code>gist</code> scope; Fine-grained: <code>Gists</code> Read &amp; write).
+        </p>
+        <label class="sync-field">
+          <span class="sync-field-label">GitHub Personal Access Token</span>
+          <input type="password" id="sync-token-input" class="sync-input" placeholder="ghp_… or github_pat_…" autocomplete="off">
+        </label>
+        <label class="sync-field">
+          <span class="sync-field-label">Gist ID <span class="sync-optional">(optional)</span></span>
+          <input type="text" id="sync-gist-input" class="sync-input" placeholder="Auto-found or created if blank" autocomplete="off">
+        </label>
+        <button type="submit" class="sync-primary-btn" id="sync-connect-btn">Connect &amp; Sync</button>
+      </form>
+
+      <div class="sync-connected-view" id="sync-connected-view" hidden>
+        <div class="sync-meta-row">
+          <span class="sync-meta-label">Gist ID</span>
+          <code class="sync-meta-value" id="sync-gist-display">—</code>
+        </div>
+        <div class="sync-meta-row">
+          <span class="sync-meta-label">Last synced</span>
+          <span class="sync-meta-value" id="sync-last-time">Never</span>
+        </div>
+        <a class="sync-open-link" id="sync-open-gist" href="https://gist.github.com" target="_blank" rel="noopener noreferrer">Open Gist ↗</a>
+        <div class="sync-actions">
+          <button type="button" class="sync-primary-btn" id="sync-now-btn">Sync Now</button>
+          <button type="button" class="sync-danger-btn" id="sync-disconnect-btn">Disconnect</button>
+        </div>
+      </div>
+
+      <div class="sync-error" id="sync-error-msg" role="alert" hidden></div>
     </div>
 
     <!-- Search Popover -->
@@ -145,13 +194,13 @@
 
     <!-- Footer Status Bar -->
     <footer class="status-bar">
-      <div class="sync-status" id="sync-status" data-state="synced">
+      <button type="button" class="sync-status" id="sync-status" data-state="unconfigured" title="Open GitHub Gist Sync settings">
         <span class="status-dot" aria-hidden="true"></span>
-        <span id="sync-label">Synced</span>
-      </div>
+        <span id="sync-label">Local only · Set up sync</span>
+      </button>
       <div class="status-right">
         <span id="toast-label" class="toast-label" role="status" aria-live="polite"></span>
-        <span id="size-label" class="size-label" title="Focused note size / 8 KB per-note sync limit">0 B / 8 KB</span>
+        <span id="size-label" class="size-label" title="Focused note size">0 B</span>
       </div>
     </footer>
 
