@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Running…</title>
+  <style>
+    body { font-family: ui-monospace, Menlo, monospace; padding: 16px; font-size: 13px; }
+    .pass { color: #15803d; }
+    .fail { color: #b91c1c; font-weight: bold; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div id="output"></div>
+  <script src="../markdown.js"></script>
+  <script>
+    const out = document.getElementById("output");
+    let failures = 0;
+
+    function log(ok, label, detail) {
+      const div = document.createElement("div");
+      div.className = ok ? "pass" : "fail";
+      div.textContent = `${ok ? "PASS" : "FAIL"}: ${label}${detail ? "\n  " + detail : ""}`;
+      out.appendChild(div);
+      if (!ok) failures++;
+    }
+
+    const roundtripFixtures = [
+      ["plain lines with blank line", "First line\n\nSecond line\nThird line"],
+      ["headings", "# Heading 1\n## Heading 2\n### Heading 3"],
+      ["inline formatting", "**bold** _italic_ **_both_** <u>under</u> ~~strike~~ `code`"],
+      ["markdown link with underscore", "[My Link](https://example.com/a_b?c=1&d=2)"],
+      ["bullet list", "- item one\n- item two\n- item three"],
+      ["numbered list", "1. first\n2. second\n3. third"],
+      ["task list mixed", "- [ ] todo\n- [x] done\n- [ ] another"],
+      ["blockquote", "> A wise quote"],
+      ["code fence", "```\nconst x = 1 * 2;\n<div>tag</div>\n```"],
+      ["escaped literals", "2 \\* 3 and snake\\_case and a \\< b"],
+      ["horizontal rule", "before\n---\nafter"],
+      ["empty string", ""],
+    ];
+
+    const host = document.createElement("div");
+
+    for (const [name, md] of roundtripFixtures) {
+      host.innerHTML = MarkdownLite.render(md);
+      const back = MarkdownLite.htmlToMarkdown(host);
+      log(
+        back === md,
+        `roundtrip: ${name}`,
+        back === md ? "" : `expected: ${JSON.stringify(md)}\ngot:      ${JSON.stringify(back)}`
+      );
+    }
+
+    // Bare URL should produce an anchor and preserve underscores without mangling
+    const bareUrlHtml = MarkdownLite.render("visit https://example.com/foo_bar_baz now");
+    log(
+      bareUrlHtml.includes('<a href="https://example.com/foo_bar_baz"') &&
+        !bareUrlHtml.includes("<em>"),
+      "bare URL with underscores",
+      bareUrlHtml
+    );
+
+    // XSS tests
+    const xssHtml = MarkdownLite.render("<script>alert(1)<\/script> [x](javascript:alert(1))");
+    log(
+      !xssHtml.toLowerCase().includes("<script") && !xssHtml.toLowerCase().includes("<a "),
+      "XSS sanitization",
+      xssHtml
+    );
+
+    // Chrome-ish contenteditable DOM serialization checks
+    const domFixtures = [
+      ["div + empty br + bold div", "<div>a</div><div><br></div><div><b>b</b></div>", "a\n\n**b**"],
+      ["inline br", "text<br>more", "text\nmore"],
+      ["trailing br in p", "<p>x<br></p>", "x"],
+    ];
+
+    for (const [name, html, expected] of domFixtures) {
+      host.innerHTML = html;
+      const got = MarkdownLite.htmlToMarkdown(host);
+      log(
+        got === expected,
+        `DOM: ${name}`,
+        got === expected ? "" : `expected: ${JSON.stringify(expected)}\ngot:      ${JSON.stringify(got)}`
+      );
+    }
+
+    // deriveTitle check
+    const t = MarkdownLite.deriveTitle({ content: "\n## **Hello** _World_" });
+    log(t === "Hello World", "deriveTitle strips markers", `got: ${JSON.stringify(t)}`);
+
+    document.title = failures === 0 ? "ALL PASS" : `FAIL ${failures}`;
+  </script>
+</body>
+</html>
