@@ -6,7 +6,7 @@
   const MAX_H = 600;
   const DEFAULT_W = 680;
   const DEFAULT_H = 480;
-  const SYNC_DEBOUNCE_MS = 1500;
+  const SYNC_DEBOUNCE_MS = 2000;
   const MAX_FOLDERS = 30;
   const COLORS = ["paper", "yellow", "green", "blue", "pink", "slate"];
   const EDITOR_PLACEHOLDER = "Start typing…  (**bold**, _italic_, # heading, - list, [] task)";
@@ -16,8 +16,17 @@
     "Notes render **as you type** — try `**bold**`, `_italic_`, `# Heading`, `- list` or `[] task`.",
     "- [ ] Select text and use the toolbar above",
     "- [ ] Click ⚙ next to the folder name to show 1–3 notes side by side",
-    "- [ ] Drag the popup's left, right or bottom edge to resize it",
+    "- [ ] Click the cloud icon (top-right) to enable GitHub Gist sync",
   ].join("\n");
+
+  // Keep a port open to background.js so pending edits push on popup close
+  try {
+    if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.connect) {
+      chrome.runtime.connect({ name: "popup" });
+    }
+  } catch {
+    // Ignore in standalone/test contexts
+  }
 
   // ---------- Synchronous startup sizing (prevents popup flash) ----------
   const isWindowView = new URLSearchParams(location.search).get("view") === "window";
@@ -47,7 +56,8 @@
     notes: new Map(), // noteId -> note
     activeFolderId: null,
     fontSize: "md",
-    pendingSync: new Set(), // `${prefix}${id}`
+    gistConfig: {},
+    isSyncing: false,
     syncTimer: null,
     editors: new Map(), // noteId -> contenteditable element
     staleNoteIds: new Set(),
@@ -60,8 +70,6 @@
     toastTimer: null,
     searchMatches: [],
     searchIndex: 0,
-    bytesUsed: 0,
-    bytesQuota: NoteStore.SYNC_TOTAL_LIMIT,
   };
 
   // ---------- DOM refs ----------
@@ -76,6 +84,22 @@
   const slotTiles = Array.from(document.querySelectorAll(".slot-tile"));
   const visibleCountEl = document.getElementById("visible-count");
   const visibleUnitEl = document.getElementById("visible-unit");
+
+  const syncBtn = document.getElementById("sync-btn");
+  const syncBadge = document.getElementById("sync-badge");
+  const syncPanel = document.getElementById("sync-panel");
+  const syncPill = document.getElementById("sync-pill");
+  const syncForm = document.getElementById("sync-form");
+  const syncTokenInput = document.getElementById("sync-token-input");
+  const syncGistInput = document.getElementById("sync-gist-input");
+  const syncConnectBtn = document.getElementById("sync-connect-btn");
+  const syncConnectedView = document.getElementById("sync-connected-view");
+  const syncGistDisplay = document.getElementById("sync-gist-display");
+  const syncLastTime = document.getElementById("sync-last-time");
+  const syncOpenGist = document.getElementById("sync-open-gist");
+  const syncNowBtn = document.getElementById("sync-now-btn");
+  const syncDisconnectBtn = document.getElementById("sync-disconnect-btn");
+  const syncErrorMsg = document.getElementById("sync-error-msg");
 
   const searchBtn = document.getElementById("search-btn");
   const searchPanel = document.getElementById("search-panel");
@@ -110,6 +134,23 @@
     return `${(bytes / 1024).toFixed(1)} KB`;
   }
 
+  function formatTimeAgo(ts) {
+    if (!ts) return "Never";
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 10) return "Just now";
+    if (diffSec < 60) return `${diffSec}s ago`;
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const d = new Date(ts);
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+
+  function maskGistId(id) {
+    if (!id) return "—";
+    if (id.length <= 12) return id;
+    return `${id.slice(0, 6)}…${id.slice(-4)}`;
+  }
+
   function showToast(text, duration = 1800) {
     clearTimeout(state.toastTimer);
     toastLabelEl.textContent = text;
@@ -122,7 +163,48 @@
 
   function setSyncStatus(status, message) {
     syncStatusEl.dataset.state = status;
+    syncBadge.dataset.state = status;
+    syncPill.dataset.state = status;
     syncLabelEl.textContent = message;
+
+    if (status === "synced") syncPill.textContent = "Connected";
+    else if (status === "syncing") syncPill.textContent = "Syncing…";
+    else if (status === "error") syncPill.textContent = "Sync error";
+    else syncPill.textContent = "Not connected";
+  }
+
+  function renderSyncPanel(errorOverride = "") {
+    const cfg = state.gistConfig || {};
+    const connected = Boolean(cfg.token);
+
+    syncForm.hidden = connected;
+    syncConnectedView.hidden = !connected;
+
+    if (connected) {
+      syncGistDisplay.textContent = maskGistId(cfg.gistId);
+      syncGistDisplay.title = cfg.gistId || "";
+      syncLastTime.textContent = formatTimeAgo(cfg.lastSyncedAt);
+      const url = cfg.gistUrl || (cfg.gistId ? `https://gist.github.com/${cfg.gistId}` : "");
+      syncOpenGist.hidden = !url;
+      if (url) syncOpenGist.href = url;
+      syncNowBtn.disabled = state.isSyncing;
+      syncNowBtn.textContent = state.isSyncing ? "Syncing…" : "Sync Now";
+    }
+
+    const errText = errorOverride || (connected && cfg.lastError) || "";
+    syncErrorMsg.hidden = !errText;
+    syncErrorMsg.textContent = errText;
+
+    if (state.isSyncing) {
+      setSyncStatus("syncing", "Syncing…");
+    } else if (!connected) {
+      setSyncStatus("unconfigured", "Local only · Set up sync");
+    } else if (errText) {
+      setSyncStatus("error", errText);
+    } else {
+      const label = cfg.lastSyncedAt ? `Synced · ${formatTimeAgo(cfg.lastSyncedAt)}` : "Synced";
+      setSyncStatus("synced", label);
+    }
   }
 
   function updateSizeLabel() {
@@ -133,16 +215,11 @@
     }
     const note = noteId ? state.notes.get(noteId) : null;
     if (!note) {
-      sizeLabelEl.textContent = "0 B / 8 KB";
-      sizeLabelEl.classList.remove("is-warning");
+      sizeLabelEl.textContent = "0 B";
       return;
     }
     const bytes = NoteStore.getRecordByteSize(NoteStore.NOTE_PREFIX, note);
-    sizeLabelEl.textContent = `${formatBytes(bytes)} / 8 KB`;
-    sizeLabelEl.classList.toggle("is-warning", bytes > NoteStore.SYNC_ITEM_LIMIT * 0.85);
-    sizeLabelEl.title =
-      `This note: ${formatBytes(bytes)} (limit: 8 KB per note)\n` +
-      `Total sync used: ${formatBytes(state.bytesUsed)} / ${formatBytes(state.bytesQuota)}`;
+    sizeLabelEl.textContent = formatBytes(bytes);
   }
 
   function nextFolderName() {
@@ -161,11 +238,25 @@
       clearTimeout(state.deleteFolderTimer);
       state.deleteFolderArmed = false;
     }
+    if (except !== syncPanel) {
+      syncPanel.hidden = true;
+      syncBtn.setAttribute("aria-expanded", "false");
+    }
     if (except !== searchPanel) searchPanel.hidden = true;
     if (except !== linkPopover) linkPopover.hidden = true;
     if (except !== swatchPopover) {
       swatchPopover.hidden = true;
       state.swatchNoteId = null;
+    }
+  }
+
+  function openSyncPanel() {
+    closeAllPopovers(syncPanel);
+    renderSyncPanel();
+    syncPanel.hidden = false;
+    syncBtn.setAttribute("aria-expanded", "true");
+    if (!state.gistConfig || !state.gistConfig.token) {
+      syncTokenInput.focus();
     }
   }
 
@@ -178,7 +269,6 @@
     updateSlotTilesUI(folder);
     folderSettingsEl.hidden = false;
 
-    // Position caret triangle directly under active tab's gear icon
     const gear = folderTabsEl.querySelector(".tab-btn.is-active .tab-gear");
     if (gear) {
       const appRect = document.querySelector(".app").getBoundingClientRect();
@@ -276,51 +366,100 @@
     swatchPopover.style.top = `${top}px`;
   }
 
-  // ---------- Sync Queue ----------
-  function scheduleSync(prefix, id) {
-    state.pendingSync.add(`${prefix}${id}`);
+  // ---------- GitHub Gist Sync Orchestration ----------
+  function scheduleSync() {
+    if (!state.gistConfig || !state.gistConfig.token) {
+      setSyncStatus("unconfigured", "Local only · Set up sync");
+      return;
+    }
     setSyncStatus("syncing", "Syncing…");
     clearTimeout(state.syncTimer);
-    state.syncTimer = setTimeout(flushSync, SYNC_DEBOUNCE_MS);
+    state.syncTimer = setTimeout(() => {
+      state.syncTimer = null;
+      triggerSync(true);
+    }, SYNC_DEBOUNCE_MS);
   }
 
-  async function flushSync() {
+  async function triggerSync(forcePush = false) {
+    if (!state.gistConfig || !state.gistConfig.token) {
+      renderSyncPanel();
+      return;
+    }
     clearTimeout(state.syncTimer);
     state.syncTimer = null;
-    if (state.pendingSync.size === 0) return;
 
-    const keys = Array.from(state.pendingSync);
-    state.pendingSync.clear();
+    state.isSyncing = true;
+    renderSyncPanel();
 
-    const records = [];
-    for (const key of keys) {
-      if (NoteStore.isNoteKey(key)) {
-        const id = key.slice(NoteStore.NOTE_PREFIX.length);
-        const note = state.notes.get(id);
-        if (note) records.push({ prefix: NoteStore.NOTE_PREFIX, record: { ...note } });
-      } else if (NoteStore.isFolderKey(key)) {
-        const id = key.slice(NoteStore.FOLDER_PREFIX.length);
-        const folder = state.folders.find((f) => f.id === id);
-        if (folder) records.push({ prefix: NoteStore.FOLDER_PREFIX, record: { ...folder } });
+    const res = await NoteStore.requestSync({ forcePush });
+    state.gistConfig = await NoteStore.getGistConfig();
+    state.isSyncing = false;
+
+    if (res && res.changed) {
+      await reconcileFromLocal();
+    }
+
+    renderSyncPanel(res && res.status === "error" ? res.message : "");
+    updateSizeLabel();
+  }
+
+  async function reconcileFromLocal() {
+    const loaded = await NoteStore.loadLocal();
+    state.notes = loaded.notes;
+    state.folders = loaded.folders;
+    state.fontSize = loaded.meta.fontSize || "md";
+    state.gistConfig = loaded.gistConfig || {};
+
+    await ensureFolderStructure();
+
+    const activeStillExists = state.folders.some((f) => f.id === state.activeFolderId);
+    if (!activeStillExists) {
+      state.activeFolderId = state.folders[0] ? state.folders[0].id : null;
+      if (state.activeFolderId) {
+        await NoteStore.saveActiveFolderId(state.activeFolderId);
       }
     }
 
-    if (records.length === 0) return;
+    renderTabs();
+    renderFontSize();
 
-    const res = await NoteStore.pushToSync(records);
-    if (typeof res.bytesUsed === "number") {
-      state.bytesUsed = res.bytesUsed;
+    // Update visible editors cleanly without disturbing the focused editor's caret
+    const activeFolder = getActiveFolder();
+    const visibleIds = activeFolder
+      ? activeFolder.noteIds.filter((_, i) => activeFolder.visible[i])
+      : [];
+    const currentEditorIds = Array.from(state.editors.keys());
+    const layoutChanged =
+      !activeStillExists ||
+      visibleIds.length !== currentEditorIds.length ||
+      visibleIds.some((id, idx) => id !== currentEditorIds[idx]);
+
+    if (layoutChanged) {
+      renderGrid();
+    } else {
+      for (const [noteId, editor] of state.editors.entries()) {
+        const latest = state.notes.get(noteId);
+        if (!latest) continue;
+        if (document.activeElement === editor) {
+          if (RichEditor.getMarkdown(editor) !== (latest.content || "")) {
+            state.staleNoteIds.add(noteId);
+          }
+        } else {
+          if (RichEditor.getMarkdown(editor) !== (latest.content || "")) {
+            RichEditor.setMarkdown(editor, latest.content || "");
+          }
+          const col = editor.closest(".note-col");
+          if (col) col.dataset.color = COLORS.includes(latest.color) ? latest.color : "paper";
+        }
+      }
+      updateSizeLabel();
     }
-    if (state.pendingSync.size === 0) {
-      setSyncStatus(res.status, res.message);
-    }
-    updateSizeLabel();
   }
 
   // ---------- Migration & Repair ----------
   async function ensureFolderStructure() {
     const localToSave = [];
-    const syncToQueue = [];
+    let isFreshSeed = false;
 
     // 1. Repair existing folders (ensure 3 valid note slots and >=1 visible)
     for (const folder of state.folders) {
@@ -333,7 +472,6 @@
         const n = NoteStore.createNote({ color: "paper" });
         state.notes.set(n.id, n);
         localToSave.push({ prefix: NoteStore.NOTE_PREFIX, record: n });
-        syncToQueue.push([NoteStore.NOTE_PREFIX, n.id]);
         folder.noteIds.push(n.id);
         modified = true;
       }
@@ -346,7 +484,6 @@
           const n = NoteStore.createNote({ color: "paper" });
           state.notes.set(n.id, n);
           localToSave.push({ prefix: NoteStore.NOTE_PREFIX, record: n });
-          syncToQueue.push([NoteStore.NOTE_PREFIX, n.id]);
           folder.noteIds[i] = n.id;
           modified = true;
         }
@@ -362,7 +499,6 @@
       if (modified) {
         folder.updatedAt = Date.now();
         localToSave.push({ prefix: NoteStore.FOLDER_PREFIX, record: folder });
-        syncToQueue.push([NoteStore.FOLDER_PREFIX, folder.id]);
       }
     }
 
@@ -395,7 +531,6 @@
         if (!COLORS.includes(legacy.color)) legacy.color = "paper";
         legacy.updatedAt = Date.now();
         localToSave.push({ prefix: NoteStore.NOTE_PREFIX, record: legacy });
-        syncToQueue.push([NoteStore.NOTE_PREFIX, legacy.id]);
         noteIds.push(legacy.id);
         visible[slot] = true;
       });
@@ -403,7 +538,6 @@
         const empty = NoteStore.createNote({ color: "paper" });
         state.notes.set(empty.id, empty);
         localToSave.push({ prefix: NoteStore.NOTE_PREFIX, record: empty });
-        syncToQueue.push([NoteStore.NOTE_PREFIX, empty.id]);
         noteIds.push(empty.id);
       }
       const migratedFolder = NoteStore.createFolder({
@@ -413,10 +547,10 @@
       });
       state.folders.push(migratedFolder);
       localToSave.push({ prefix: NoteStore.FOLDER_PREFIX, record: migratedFolder });
-      syncToQueue.push([NoteStore.FOLDER_PREFIX, migratedFolder.id]);
     }
 
-    // 3. First run with no folders at all -> seed Folder 1 with welcome note
+    // 3. First run with no folders at all -> seed local-only Folder 1 with welcome note
+    //    (marked with WELCOME_SEED_KEY so connecting to an existing Gist replaces it cleanly)
     if (state.folders.length === 0) {
       const welcome = NoteStore.createNote({ color: "paper", content: WELCOME_MD });
       const second = NoteStore.createNote({ color: "yellow", content: "" });
@@ -424,7 +558,6 @@
       [welcome, second, third].forEach((n) => {
         state.notes.set(n.id, n);
         localToSave.push({ prefix: NoteStore.NOTE_PREFIX, record: n });
-        syncToQueue.push([NoteStore.NOTE_PREFIX, n.id]);
       });
       const folder = NoteStore.createFolder({
         name: "Folder 1",
@@ -433,14 +566,12 @@
       });
       state.folders.push(folder);
       localToSave.push({ prefix: NoteStore.FOLDER_PREFIX, record: folder });
-      syncToQueue.push([NoteStore.FOLDER_PREFIX, folder.id]);
+      await NoteStore.setWelcomeSeedId(folder.id);
+      isFreshSeed = true;
     }
 
     if (localToSave.length > 0) {
-      await NoteStore.saveLocal(localToSave);
-      for (const [prefix, id] of syncToQueue) {
-        scheduleSync(prefix, id);
-      }
+      await NoteStore.saveLocal(localToSave, { markPending: !isFreshSeed });
     }
   }
 
@@ -476,11 +607,8 @@
           "</svg>";
         gear.addEventListener("click", (e) => {
           e.stopPropagation();
-          if (folderSettingsEl.hidden) {
-            openFolderSettings(false);
-          } else {
-            folderSettingsEl.hidden = true;
-          }
+          if (folderSettingsEl.hidden) openFolderSettings(false);
+          else folderSettingsEl.hidden = true;
         });
         gear.addEventListener("keydown", (e) => {
           if (e.key === "Enter" || e.key === " ") {
@@ -493,15 +621,11 @@
       }
 
       btn.addEventListener("click", () => {
-        if (folder.id !== state.activeFolderId) {
-          switchToFolder(folder.id);
-        }
+        if (folder.id !== state.activeFolderId) switchToFolder(folder.id);
       });
 
       btn.addEventListener("dblclick", () => {
-        if (folder.id !== state.activeFolderId) {
-          switchToFolder(folder.id);
-        }
+        if (folder.id !== state.activeFolderId) switchToFolder(folder.id);
         openFolderSettings(true);
       });
 
@@ -520,7 +644,6 @@
     col.dataset.color = COLORS.includes(note.color) ? note.color : "paper";
     col.dataset.noteId = note.id;
 
-    // Hover/focus tools
     const tools = document.createElement("div");
     tools.className = "col-tools";
 
@@ -588,7 +711,7 @@
       const ed = state.editors.get(note.id);
       if (ed) RichEditor.setMarkdown(ed, "");
       await NoteStore.saveLocal([{ prefix: NoteStore.NOTE_PREFIX, record: current }]);
-      scheduleSync(NoteStore.NOTE_PREFIX, current.id);
+      scheduleSync();
       updateSizeLabel();
       showToast("Note cleared");
     });
@@ -597,7 +720,6 @@
     tools.appendChild(copyBtn);
     tools.appendChild(clearBtn);
 
-    // Editor
     const editor = document.createElement("div");
     editor.className = "editor";
     editor.dataset.noteId = note.id;
@@ -612,7 +734,7 @@
           current.content = md;
           current.updatedAt = Date.now();
           await NoteStore.saveLocal([{ prefix: NoteStore.NOTE_PREFIX, record: current }]);
-          scheduleSync(NoteStore.NOTE_PREFIX, current.id);
+          scheduleSync();
           updateSizeLabel();
         }
       },
@@ -629,7 +751,11 @@
       if (state.staleNoteIds.has(note.id)) {
         state.staleNoteIds.delete(note.id);
         const latest = state.notes.get(note.id);
-        if (latest) RichEditor.setMarkdown(editor, latest.content);
+        if (latest) {
+          RichEditor.setMarkdown(editor, latest.content || "");
+          const col = editor.closest(".note-col");
+          if (col) col.dataset.color = COLORS.includes(latest.color) ? latest.color : "paper";
+        }
       }
     });
 
@@ -695,6 +821,7 @@
     renderFontSize();
     renderGrid();
     updateToolbarState();
+    renderSyncPanel();
   }
 
   // ---------- Folder Actions ----------
@@ -733,11 +860,7 @@
       NoteStore.saveActiveFolderId(folder.id),
     ]);
 
-    scheduleSync(NoteStore.NOTE_PREFIX, n1.id);
-    scheduleSync(NoteStore.NOTE_PREFIX, n2.id);
-    scheduleSync(NoteStore.NOTE_PREFIX, n3.id);
-    scheduleSync(NoteStore.FOLDER_PREFIX, folder.id);
-
+    scheduleSync();
     renderAll();
     const first = firstVisibleEditor();
     if (first) first.focus();
@@ -769,23 +892,18 @@
     state.folders.splice(idx, 1);
 
     const toDelete = [{ prefix: NoteStore.FOLDER_PREFIX, id: folder.id }];
-    state.pendingSync.delete(`${NoteStore.FOLDER_PREFIX}${folder.id}`);
     for (const id of folder.noteIds) {
       state.notes.delete(id);
-      state.pendingSync.delete(`${NoteStore.NOTE_PREFIX}${id}`);
       toDelete.push({ prefix: NoteStore.NOTE_PREFIX, id });
     }
 
     const next = state.folders[Math.min(idx, state.folders.length - 1)];
     state.activeFolderId = next.id;
     await NoteStore.saveActiveFolderId(next.id);
-
-    setSyncStatus("syncing", "Syncing…");
-    const res = await NoteStore.deleteRecords(toDelete);
-    if (typeof res.bytesUsed === "number") state.bytesUsed = res.bytesUsed;
-    setSyncStatus(res.status, res.message);
+    await NoteStore.deleteRecords(toDelete);
 
     renderAll();
+    scheduleSync();
     showToast("Folder deleted");
   }
 
@@ -855,7 +973,7 @@
       item.folder.visible[item.slot] = true;
       item.folder.updatedAt = Date.now();
       await NoteStore.saveLocal([{ prefix: NoteStore.FOLDER_PREFIX, record: item.folder }]);
-      scheduleSync(NoteStore.FOLDER_PREFIX, item.folder.id);
+      scheduleSync();
     }
 
     renderTabs();
@@ -892,7 +1010,7 @@
     folder.updatedAt = Date.now();
     renderTabs();
     await NoteStore.saveLocal([{ prefix: NoteStore.FOLDER_PREFIX, record: folder }]);
-    scheduleSync(NoteStore.FOLDER_PREFIX, folder.id);
+    scheduleSync();
   });
 
   folderNameInput.addEventListener("keydown", (e) => {
@@ -923,8 +1041,68 @@
       updateSlotTilesUI(folder);
       renderGrid();
       await NoteStore.saveLocal([{ prefix: NoteStore.FOLDER_PREFIX, record: folder }]);
-      scheduleSync(NoteStore.FOLDER_PREFIX, folder.id);
+      scheduleSync();
     });
+  });
+
+  // Sync panel controls
+  syncBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (syncPanel.hidden) openSyncPanel();
+    else closeAllPopovers();
+  });
+
+  syncStatusEl.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (syncPanel.hidden) openSyncPanel();
+    else closeAllPopovers();
+  });
+
+  syncForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const token = syncTokenInput.value.trim();
+    const gistId = syncGistInput.value.trim();
+    if (!token) {
+      renderSyncPanel("Please enter a GitHub token");
+      syncTokenInput.focus();
+      return;
+    }
+
+    syncConnectBtn.disabled = true;
+    syncConnectBtn.textContent = "Connecting…";
+    state.isSyncing = true;
+    renderSyncPanel();
+
+    const res = await NoteStore.requestConnect({ token, gistId });
+    state.gistConfig = await NoteStore.getGistConfig();
+    state.isSyncing = false;
+    syncConnectBtn.disabled = false;
+    syncConnectBtn.textContent = "Connect & Sync";
+
+    if (res && res.status === "error") {
+      renderSyncPanel(res.message);
+      return;
+    }
+
+    syncTokenInput.value = "";
+    syncGistInput.value = "";
+    await reconcileFromLocal();
+    renderSyncPanel();
+    showToast("GitHub Gist connected!");
+  });
+
+  syncNowBtn.addEventListener("click", () => {
+    triggerSync(true);
+  });
+
+  syncDisconnectBtn.addEventListener("click", async () => {
+    clearTimeout(state.syncTimer);
+    state.syncTimer = null;
+    await NoteStore.disconnectGist();
+    state.gistConfig = {};
+    state.isSyncing = false;
+    renderSyncPanel();
+    showToast("Sync disconnected");
   });
 
   searchBtn.addEventListener("click", (e) => {
@@ -963,7 +1141,9 @@
   });
 
   popoutBtn.addEventListener("click", async () => {
-    await flushSync();
+    if (state.gistConfig && state.gistConfig.token && state.syncTimer) {
+      await triggerSync(true);
+    }
     const url = chrome.runtime.getURL("popup.html?view=window");
     if (chrome.windows && chrome.windows.create) {
       await chrome.windows.create({ url, type: "popup", width: 900, height: 620 });
@@ -973,7 +1153,6 @@
     }
   });
 
-  // Formatting toolbar buttons (preventDefault on mousedown preserves editor selection)
   for (const btn of toolbarButtons) {
     btn.addEventListener("mousedown", (e) => e.preventDefault());
     btn.addEventListener("click", (e) => {
@@ -1029,6 +1208,7 @@
       state.fontSize = btn.dataset.font;
       renderFontSize();
       await NoteStore.saveMeta({ fontSize: state.fontSize });
+      scheduleSync();
     });
   }
 
@@ -1044,25 +1224,25 @@
     swatchPopover.hidden = true;
     state.swatchNoteId = null;
     await NoteStore.saveLocal([{ prefix: NoteStore.NOTE_PREFIX, record: note }]);
-    scheduleSync(NoteStore.NOTE_PREFIX, note.id);
+    scheduleSync();
   });
 
-  // Close popovers on outside click
   document.addEventListener("mousedown", (e) => {
     const insidePopover =
       folderSettingsEl.contains(e.target) ||
       folderMenuEl.contains(e.target) ||
+      syncPanel.contains(e.target) ||
       searchPanel.contains(e.target) ||
       linkPopover.contains(e.target) ||
       swatchPopover.contains(e.target) ||
       e.target.closest(".tab-gear") ||
       e.target.closest("#folder-menu-btn") ||
+      e.target.closest("#sync-btn") ||
+      e.target.closest("#sync-status") ||
       e.target.closest("#search-btn") ||
       e.target.closest("#link-btn") ||
       e.target.closest(".col-tool-btn");
-    if (!insidePopover) {
-      closeAllPopovers();
-    }
+    if (!insidePopover) closeAllPopovers();
   });
 
   document.addEventListener("selectionchange", () => {
@@ -1095,6 +1275,7 @@
       const anyOpen =
         !folderSettingsEl.hidden ||
         !folderMenuEl.hidden ||
+        !syncPanel.hidden ||
         !searchPanel.hidden ||
         !linkPopover.hidden ||
         !swatchPopover.hidden;
@@ -1106,9 +1287,15 @@
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") flushSync();
+    if (document.visibilityState === "hidden" && state.gistConfig && state.gistConfig.token && state.syncTimer) {
+      triggerSync(true);
+    }
   });
-  window.addEventListener("pagehide", flushSync);
+  window.addEventListener("pagehide", () => {
+    if (state.gistConfig && state.gistConfig.token && state.syncTimer) {
+      triggerSync(true);
+    }
+  });
 
   // ---------- Custom Popup Resize Handles ----------
   if (!isWindowView) {
@@ -1180,40 +1367,48 @@
     });
   }
 
-  // ---------- Remote Sync Listener ----------
-  function subscribeToSyncUpdates() {
-    NoteStore.subscribeRemoteChanges(async (changes) => {
+  // ---------- Live Local Storage Listener (background sync & multi-window) ----------
+  function subscribeToLocalChanges() {
+    NoteStore.subscribeLocalChanges((changes) => {
       let tabsDirty = false;
       let gridDirty = false;
-      const localUpdates = [];
+      let configDirty = false;
 
       for (const [key, change] of Object.entries(changes)) {
-        if (key === NoteStore.META_KEY && change.newValue && change.newValue.fontSize) {
-          state.fontSize = change.newValue.fontSize;
-          renderFontSize();
+        if (key === NoteStore.GIST_CONFIG_KEY) {
+          state.gistConfig = change.newValue || {};
+          configDirty = true;
           continue;
         }
-        if (state.pendingSync.has(key)) continue;
+        if (key === NoteStore.META_KEY && change.newValue && change.newValue.fontSize) {
+          if (state.fontSize !== change.newValue.fontSize) {
+            state.fontSize = change.newValue.fontSize;
+            renderFontSize();
+          }
+          continue;
+        }
 
         const incoming = change.newValue;
 
         if (NoteStore.isNoteKey(key)) {
           const noteId = key.slice(NoteStore.NOTE_PREFIX.length);
           if (!incoming || incoming.deletedAt) {
-            state.notes.delete(noteId);
+            if (state.notes.delete(noteId)) gridDirty = true;
             continue;
           }
           const existing = state.notes.get(noteId);
           if (!existing || (incoming.updatedAt || 0) > (existing.updatedAt || 0)) {
             state.notes.set(noteId, incoming);
-            localUpdates.push({ prefix: NoteStore.NOTE_PREFIX, record: incoming });
-
             const editor = state.editors.get(noteId);
             if (editor) {
               if (document.activeElement === editor) {
-                state.staleNoteIds.add(noteId);
+                if (RichEditor.getMarkdown(editor) !== (incoming.content || "")) {
+                  state.staleNoteIds.add(noteId);
+                }
               } else {
-                RichEditor.setMarkdown(editor, incoming.content || "");
+                if (RichEditor.getMarkdown(editor) !== (incoming.content || "")) {
+                  RichEditor.setMarkdown(editor, incoming.content || "");
+                }
                 const col = editor.closest(".note-col");
                 if (col) col.dataset.color = COLORS.includes(incoming.color) ? incoming.color : "paper";
               }
@@ -1232,13 +1427,11 @@
           }
           if (idx === -1) {
             state.folders.push(incoming);
-            localUpdates.push({ prefix: NoteStore.FOLDER_PREFIX, record: incoming });
             tabsDirty = true;
           } else if ((incoming.updatedAt || 0) > (state.folders[idx].updatedAt || 0)) {
             const prevVis = JSON.stringify(state.folders[idx].visible);
             const prevIds = JSON.stringify(state.folders[idx].noteIds);
             state.folders[idx] = incoming;
-            localUpdates.push({ prefix: NoteStore.FOLDER_PREFIX, record: incoming });
             tabsDirty = true;
             if (
               folderId === state.activeFolderId &&
@@ -1251,9 +1444,6 @@
         }
       }
 
-      if (localUpdates.length > 0) {
-        await NoteStore.saveLocal(localUpdates);
-      }
       if (tabsDirty) {
         state.folders.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
         if (!state.folders.some((f) => f.id === state.activeFolderId)) {
@@ -1265,19 +1455,20 @@
       if (gridDirty) {
         renderGrid();
       }
-      state.bytesUsed = await NoteStore.getSyncBytesUsed();
+      if (configDirty && !state.isSyncing) {
+        renderSyncPanel();
+      }
       updateSizeLabel();
     });
   }
 
   // ---------- Init ----------
   async function init() {
-    const loaded = await NoteStore.loadAll();
+    const loaded = await NoteStore.loadLocal();
     state.notes = loaded.notes;
     state.folders = loaded.folders;
     state.fontSize = loaded.meta.fontSize || "md";
-    state.bytesUsed = loaded.sync.bytesUsed || 0;
-    state.bytesQuota = loaded.sync.bytesQuota || NoteStore.SYNC_TOTAL_LIMIT;
+    state.gistConfig = loaded.gistConfig || {};
 
     await ensureFolderStructure();
 
@@ -1287,11 +1478,14 @@
       state.activeFolderId = state.folders[0].id;
     }
 
-    setSyncStatus(loaded.sync.status, loaded.sync.message);
     renderAll();
     const first = firstVisibleEditor();
     if (first) first.focus();
-    subscribeToSyncUpdates();
+    subscribeToLocalChanges();
+
+    if (state.gistConfig && state.gistConfig.token) {
+      triggerSync(Boolean(state.gistConfig.pendingPush));
+    }
   }
 
   init();

@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Running…</title>
+  <style>
+    body { font-family: ui-monospace, Menlo, monospace; padding: 16px; font-size: 13px; }
+    .pass { color: #15803d; }
+    .fail { color: #b91c1c; font-weight: bold; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div id="output"></div>
+  <script>
+    // In-memory mock for chrome.storage.local (must be defined before loading sync.js)
+    function createMockChrome() {
+      const store = {};
+      const listeners = [];
+      return {
+        _store: store,
+        _reset(initial = {}) {
+          for (const k of Object.keys(store)) delete store[k];
+          Object.assign(store, JSON.parse(JSON.stringify(initial)));
+        },
+        storage: {
+          local: {
+            async get(keys) {
+              if (keys === null || keys === undefined) {
+                return JSON.parse(JSON.stringify(store));
+              }
+              if (typeof keys === "string") {
+                return Object.prototype.hasOwnProperty.call(store, keys)
+                  ? { [keys]: JSON.parse(JSON.stringify(store[keys])) }
+                  : {};
+              }
+              if (Array.isArray(keys)) {
+                const out = {};
+                for (const k of keys) {
+                  if (Object.prototype.hasOwnProperty.call(store, k)) {
+                    out[k] = JSON.parse(JSON.stringify(store[k]));
+                  }
+                }
+                return out;
+              }
+              return {};
+            },
+            async set(obj) {
+              const changes = {};
+              for (const [k, v] of Object.entries(obj)) {
+                changes[k] = {
+                  oldValue: store[k],
+                  newValue: JSON.parse(JSON.stringify(v)),
+                };
+                store[k] = JSON.parse(JSON.stringify(v));
+              }
+              for (const fn of listeners) fn(changes, "local");
+            },
+            async remove(keys) {
+              const list = Array.isArray(keys) ? keys : [keys];
+              const changes = {};
+              for (const k of list) {
+                if (Object.prototype.hasOwnProperty.call(store, k)) {
+                  changes[k] = { oldValue: store[k] };
+                  delete store[k];
+                }
+              }
+              for (const fn of listeners) fn(changes, "local");
+            },
+          },
+          onChanged: {
+            addListener(fn) { listeners.push(fn); },
+            removeListener(fn) {
+              const idx = listeners.indexOf(fn);
+              if (idx !== -1) listeners.splice(idx, 1);
+            },
+          },
+        },
+      };
+    }
+
+    globalThis.chrome = createMockChrome();
+  </script>
+  <script src="../sync.js"></script>
+  <script>
+    const out = document.getElementById("output");
+    let failures = 0;
+
+    function assert(ok, label, detail = "") {
+      const div = document.createElement("div");
+      div.className = ok ? "pass" : "fail";
+      div.textContent = `${ok ? "PASS" : "FAIL"}: ${label}${detail ? "\n  " + detail : ""}`;
+      out.appendChild(div);
+      if (!ok) failures++;
+    }
+
+    function mockResponse(status, body, headers = {}) {
+      const lower = {};
+      for (const [k, v] of Object.entries(headers)) lower[k.toLowerCase()] = v;
+      return {
+        status,
+        ok: status >= 200 && status < 300,
+        headers: { get: (k) => lower[String(k).toLowerCase()] || null },
+        async json() { return JSON.parse(JSON.stringify(body)); },
+        async text() { return typeof body === "string" ? body : JSON.stringify(body); },
+      };
+    }
+
+    function createFakeGitHub() {
+      const state = {
+        gists: new Map(), // id -> { id, public, html_url, etag, files }
+        etagCounter: 1,
+        calls: [],
+        failMode: null, // null | "401" | "network"
+        nextId: 1,
+      };
+
+      globalThis.fetch = async (url, init = {}) => {
+        const method = (init.method || "GET").toUpperCase();
+        const headers = init.headers || {};
+        state.calls.push({ method, url, headers, body: init.body });
+
+        if (state.failMode === "network") {
+          throw new TypeError("Failed to fetch");
+        }
+        if (state.failMode === "401") {
+          return mockResponse(401, { message: "Bad credentials" });
+        }
+
+        if (url === "https://api.github.com/user" && method === "GET") {
+          return mockResponse(200, { login: "tester" });
+        }
+
+        if (url.startsWith("https://api.github.com/gists?per_page=") && method === "GET") {
+          return mockResponse(200, Array.from(state.gists.values()));
+        }
+
+        if (url === "https://api.github.com/gists" && method === "POST") {
+          const parsed = JSON.parse(init.body);
+          const id = `gistabc${state.nextId++}`;
+          const etag = `"etag-${state.etagCounter++}"`;
+          const gist = {
+            id,
+            public: Boolean(parsed.public),
+            html_url: `https://gist.github.com/tester/${id}`,
+            etag,
+            files: parsed.files,
+          };
+          state.gists.set(id, gist);
+          return mockResponse(201, gist, { ETag: etag });
+        }
+
+        const gistMatch = url.match(/^https:\/\/api\.github\.com\/gists\/([^/?]+)$/);
+        if (gistMatch) {
+          const id = decodeURIComponent(gistMatch[1]);
+          const gist = state.gists.get(id);
+          if (!gist) return mockResponse(404, { message: "Not Found" });
+
+          if (method === "GET") {
+            if (headers["If-None-Match"] && headers["If-None-Match"] === gist.etag) {
+              return mockResponse(304, null, { ETag: gist.etag });
+            }
+            return mockResponse(200, gist, { ETag: gist.etag });
+          }
+
+          if (method === "PATCH") {
+            const parsed = JSON.parse(init.body);
+            gist.files = { ...gist.files, ...parsed.files };
+            gist.etag = `"etag-${state.etagCounter++}"`;
+            return mockResponse(200, gist, { ETag: gist.etag });
+          }
+        }
+
+        return mockResponse(404, { message: `Unhandled mock: ${method} ${url}` });
+      };
+
+      return state;
+    }
+
+    async function runTests() {
+      const gh = createFakeGitHub();
+
+      // --- Test 1: PC 1 initial connect (no existing gist) ---
+      chrome._reset({
+        folder_f1: { id: "f1", name: "Work", noteIds: ["n1", "n2", "n3"], visible: [true, false, false], createdAt: 100, updatedAt: 100 },
+        note_n1: { id: "n1", content: "Hello PC1", color: "paper", createdAt: 100, updatedAt: 200 },
+        note_n2: { id: "n2", content: "", color: "yellow", createdAt: 100, updatedAt: 100 },
+        note_n3: { id: "n3", content: "", color: "blue", createdAt: 100, updatedAt: 100 },
+        meta: { fontSize: "lg", updatedAt: 150 },
+      });
+
+      const r1 = await NoteStore.connectGist({ token: "ghp_secret123" });
+      const createdGist = Array.from(gh.gists.values())[0];
+      const rawContent = createdGist && createdGist.files["quick-sticky-notes.json"].content;
+      const cfg1 = await NoteStore.getGistConfig();
+
+      assert(r1.status === "synced", "Test 1: PC1 connect synced", JSON.stringify(r1));
+      assert(createdGist && createdGist.public === false, "Test 1: created gist is secret (public: false)");
+      assert(rawContent && !rawContent.includes("ghp_secret123") && !rawContent.includes("gist_config"), "Test 1: token & gist_config never uploaded to gist");
+      assert(cfg1.gistId === createdGist.id && Boolean(cfg1.etag), "Test 1: stores gistId and etag locally");
+
+      const sharedGistId = createdGist.id;
+
+      // --- Test 2: PC 2 connect with untouched welcome folder ---
+      chrome._reset({
+        ui_welcome_seed_id: "w_folder",
+        folder_w_folder: { id: "w_folder", name: "Folder 1", noteIds: ["w1", "w2", "w3"], visible: [true, true, false], createdAt: 500, updatedAt: 500 },
+        note_w1: { id: "w1", content: "Welcome", color: "paper", createdAt: 500, updatedAt: 500 },
+        note_w2: { id: "w2", content: "", color: "yellow", createdAt: 500, updatedAt: 500 },
+        note_w3: { id: "w3", content: "", color: "blue", createdAt: 500, updatedAt: 500 },
+      });
+
+      gh.calls.length = 0;
+      const r2 = await NoteStore.connectGist({ token: "ghp_secret123" });
+      const loaded2 = await NoteStore.loadLocal();
+
+      assert(r2.status === "synced" && r2.gistId === sharedGistId, "Test 2: PC2 auto-discovered PC1 gist");
+      assert(loaded2.folders.length === 1 && loaded2.folders[0].id === "f1", "Test 2: untouched welcome folder replaced (no duplicate Folder 1)", JSON.stringify(loaded2.folders));
+      assert(!loaded2.notes.has("w1") && loaded2.notes.get("n1").content === "Hello PC1", "Test 2: welcome notes deleted and PC1 note loaded");
+      assert(loaded2.meta.fontSize === "lg", "Test 2: synced meta fontSize loaded");
+
+      // --- Test 3: Conditional 304 Not Modified ---
+      gh.calls.length = 0;
+      const r3a = await NoteStore.syncWithGist({ forcePush: false });
+      const patchCalls3a = gh.calls.filter((c) => c.method === "PATCH");
+      assert(r3a.status === "synced" && patchCalls3a.length === 0, "Test 3a: 304 with no pendingPush performs zero PATCHes", JSON.stringify(gh.calls));
+
+      await NoteStore.saveLocal([
+        { prefix: "note_", record: { id: "n2", content: "PC2 edit", color: "yellow", createdAt: 100, updatedAt: 600 } },
+      ]);
+      gh.calls.length = 0;
+      const r3b = await NoteStore.syncWithGist({ forcePush: true });
+      const patchCalls3b = gh.calls.filter((c) => c.method === "PATCH");
+      assert(r3b.status === "synced" && patchCalls3b.length === 1, "Test 3b: 304 with pendingPush sends PATCH");
+
+      // --- Test 4: Concurrent edit conflict merge (both edits preserved) ---
+      // Simulate PC1 remotely updating n1 (updatedAt: 900) while PC2 locally updates n2 (updatedAt: 950)
+      const remoteGist = gh.gists.get(sharedGistId);
+      const remotePayload = JSON.parse(remoteGist.files["quick-sticky-notes.json"].content);
+      remotePayload.notes.n1 = { id: "n1", content: "PC1 newer edit", color: "paper", createdAt: 100, updatedAt: 900 };
+      remoteGist.files["quick-sticky-notes.json"].content = JSON.stringify(remotePayload);
+      remoteGist.etag = `"etag-remote-conflict"`;
+
+      await NoteStore.saveLocal([
+        { prefix: "note_", record: { id: "n2", content: "PC2 newer edit", color: "yellow", createdAt: 100, updatedAt: 950 } },
+      ]);
+      const r4 = await NoteStore.syncWithGist({ forcePush: true });
+      const mergedLocal = await NoteStore.loadLocal();
+      const mergedRemote = JSON.parse(remoteGist.files["quick-sticky-notes.json"].content);
+
+      assert(r4.status === "synced" && r4.changed === true, "Test 4: conflict sync reported changed=true");
+      assert(mergedLocal.notes.get("n1").content === "PC1 newer edit" && mergedLocal.notes.get("n2").content === "PC2 newer edit", "Test 4: local has both PC1 and PC2 edits");
+      assert(mergedRemote.notes.n1.content === "PC1 newer edit" && mergedRemote.notes.n2.content === "PC2 newer edit", "Test 4: remote gist has both PC1 and PC2 edits");
+
+      // --- Test 5: Soft-delete tombstone sync ---
+      const delTime = Date.now() + 5000;
+      const remotePayload5 = JSON.parse(remoteGist.files["quick-sticky-notes.json"].content);
+      remotePayload5.folders.f1 = { id: "f1", deletedAt: delTime, updatedAt: delTime };
+      remotePayload5.notes.n3 = { id: "n3", deletedAt: delTime, updatedAt: delTime };
+      remoteGist.files["quick-sticky-notes.json"].content = JSON.stringify(remotePayload5);
+      remoteGist.etag = `"etag-tombstone"`;
+
+      const r5 = await NoteStore.syncWithGist({ forcePush: false });
+      const loaded5 = await NoteStore.loadLocal();
+      assert(r5.status === "synced" && loaded5.folders.length === 0 && !loaded5.notes.has("n3"), "Test 5: remote tombstones remove folder and note locally");
+
+      // --- Test 6: Auth failure (401) & network error keep pendingPush ---
+      await NoteStore.saveLocal([
+        { prefix: "note_", record: { id: "n1", content: "Offline draft", color: "paper", createdAt: 100, updatedAt: delTime + 1000 } },
+      ]);
+
+      gh.failMode = "401";
+      const r6a = await NoteStore.syncWithGist({ forcePush: true });
+      const cfg6a = await NoteStore.getGistConfig();
+      assert(r6a.status === "error" && /Invalid or expired/i.test(r6a.message) && cfg6a.pendingPush === true, "Test 6a: 401 returns clear error and keeps pendingPush", JSON.stringify(r6a));
+
+      gh.failMode = "network";
+      const r6b = await NoteStore.syncWithGist({ forcePush: true });
+      const cfg6b = await NoteStore.getGistConfig();
+      const loaded6 = await NoteStore.loadLocal();
+      assert(r6b.status === "error" && /Offline/i.test(r6b.message) && cfg6b.pendingPush === true, "Test 6b: network failure returns Offline message and keeps pendingPush", JSON.stringify(r6b));
+      assert(loaded6.notes.get("n1").content === "Offline draft", "Test 6b: local note preserved after sync failures");
+
+      gh.failMode = null;
+
+      // Test 7: connectGist failure reverts broken config
+      await NoteStore.disconnectGist();
+      gh.failMode = "401";
+      const r7 = await NoteStore.connectGist({ token: "bad_token" });
+      const cfg7 = await NoteStore.getGistConfig();
+      assert(r7.status === "error" && !cfg7.token, "Test 7: failed connectGist does not leave broken token saved");
+
+      document.title = failures === 0 ? "ALL PASS" : `FAIL ${failures}`;
+    }
+
+    runTests().catch((err) => {
+      assert(false, "Unhandled exception in test runner", String(err && (err.stack || err)));
+      document.title = `FAIL ${failures}`;
+    });
+  </script>
+</body>
+</html>

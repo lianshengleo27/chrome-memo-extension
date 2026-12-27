@@ -195,6 +195,37 @@ body.is-resizing {
   color: #ffffff;
 }
 
+.sync-trigger-btn {
+  position: relative;
+}
+
+.sync-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fbbf24;
+  border: 1px solid #4c1d95;
+}
+
+.sync-badge[data-state="synced"] {
+  display: none;
+}
+
+.sync-badge[data-state="syncing"] {
+  background: #fbbf24;
+}
+
+.sync-badge[data-state="error"] {
+  background: #ef4444;
+}
+
+.sync-badge[data-state="unconfigured"] {
+  background: #cbd5e1;
+}
+
 /* ---------- Folder Settings Popover ---------- */
 @keyframes popIn {
   from {
@@ -337,8 +368,9 @@ body.is-resizing {
   color: #ffffff;
 }
 
-/* ---------- White Popovers (Folder Menu, Search, Link, Swatches) ---------- */
+/* ---------- White Popovers (Folder Menu, Sync, Search, Link, Swatches) ---------- */
 .popover-menu,
+.sync-panel,
 .search-panel,
 .link-popover,
 .swatch-popover {
@@ -349,6 +381,209 @@ body.is-resizing {
   box-shadow: 0 12px 30px rgba(15, 23, 42, 0.18);
   z-index: 40;
   animation: popIn 0.11s ease-out;
+}
+
+.sync-panel {
+  top: 42px;
+  right: 10px;
+  width: min(320px, calc(100% - 20px));
+  padding: 14px 16px;
+}
+
+.sync-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.sync-panel-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #111827;
+}
+
+.sync-pill {
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: #f3f4f6;
+  color: #4b5563;
+}
+
+.sync-pill[data-state="synced"] {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.sync-pill[data-state="syncing"] {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.sync-pill[data-state="error"] {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.sync-help {
+  margin: 0 0 10px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.sync-help a {
+  color: var(--indigo);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.sync-help a:hover {
+  text-decoration: underline;
+}
+
+.sync-help code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  background: #f3f4f6;
+  padding: 1px 4px;
+  border-radius: 3px;
+  color: #374151;
+}
+
+.sync-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 9px;
+}
+
+.sync-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #374151;
+}
+
+.sync-optional {
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.sync-input {
+  width: 100%;
+  padding: 6px 9px;
+  border: 1px solid #d1d5db;
+  border-radius: 6px;
+  outline: none;
+  font-size: 12.5px;
+  color: var(--text-main);
+  background: #ffffff;
+}
+
+.sync-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.16);
+}
+
+.sync-primary-btn,
+.sync-danger-btn {
+  padding: 6px 12px;
+  border: none;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, opacity 0.12s ease;
+}
+
+.sync-primary-btn {
+  background: var(--indigo);
+  color: #ffffff;
+}
+
+.sync-primary-btn:hover:not(:disabled) {
+  background: #3730a3;
+}
+
+.sync-form .sync-primary-btn {
+  width: 100%;
+  margin-top: 2px;
+}
+
+.sync-danger-btn {
+  background: #fef2f2;
+  color: #b91c1c;
+  border: 1px solid #fecaca;
+}
+
+.sync-danger-btn:hover:not(:disabled) {
+  background: #fee2e2;
+}
+
+.sync-primary-btn:disabled,
+.sync-danger-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.sync-connected-view {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sync-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.sync-meta-label {
+  color: var(--text-muted);
+}
+
+.sync-meta-value {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.sync-open-link {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--indigo);
+  text-decoration: none;
+  align-self: flex-start;
+}
+
+.sync-open-link:hover {
+  text-decoration: underline;
+}
+
+.sync-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.sync-actions .sync-primary-btn {
+  flex: 1;
+}
+
+.sync-error {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 11.5px;
+  line-height: 1.4;
 }
 
 .popover-menu {
@@ -946,12 +1181,30 @@ body.is-resizing {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  padding: 2px 6px;
+  margin-left: -6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.sync-status:hover {
+  background: var(--indigo-hover);
+  color: var(--indigo);
 }
 
 .status-dot {
   width: 6.5px;
   height: 6.5px;
   border-radius: 50%;
+  background: #9ca3af;
+}
+
+.sync-status[data-state="synced"] .status-dot {
   background: #22c55e;
 }
 
@@ -959,11 +1212,12 @@ body.is-resizing {
   background: #f59e0b;
 }
 
-.sync-status[data-state="too_large"] .status-dot,
-.sync-status[data-state="quota_exceeded"] .status-dot,
-.sync-status[data-state="rate_limited"] .status-dot,
+.sync-status[data-state="unconfigured"] .status-dot {
+  background: #9ca3af;
+}
+
 .sync-status[data-state="error"] .status-dot {
-  background: #ea580c;
+  background: #ef4444;
 }
 
 .status-right {
