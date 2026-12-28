@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Quick Sticky Notes",
   "version": "0.3.1",
-  "description": "Fast live-rendered Markdown sticky notes organized in folders with side-by-side notes, resizable popup, and private GitHub Gist cross-device sync.",
+  "description": "Fast live-rendered Markdown notes with side-by-side notes",
   "permissions": [
     "storage"
   ],
