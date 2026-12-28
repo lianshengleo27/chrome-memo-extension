@@ -553,8 +553,8 @@
     //    (marked with WELCOME_SEED_KEY so connecting to an existing Gist replaces it cleanly)
     if (state.folders.length === 0) {
       const welcome = NoteStore.createNote({ color: "paper", content: WELCOME_MD });
-      const second = NoteStore.createNote({ color: "yellow", content: "" });
-      const third = NoteStore.createNote({ color: "blue", content: "" });
+      const second = NoteStore.createNote({ color: "paper", content: "" });
+      const third = NoteStore.createNote({ color: "paper", content: "" });
       [welcome, second, third].forEach((n) => {
         state.notes.set(n.id, n);
         localToSave.push({ prefix: NoteStore.NOTE_PREFIX, record: n });
@@ -839,8 +839,8 @@
     if (state.folders.length >= MAX_FOLDERS) return;
     closeAllPopovers();
     const n1 = NoteStore.createNote({ color: "paper" });
-    const n2 = NoteStore.createNote({ color: "yellow" });
-    const n3 = NoteStore.createNote({ color: "blue" });
+    const n2 = NoteStore.createNote({ color: "paper" });
+    const n3 = NoteStore.createNote({ color: "paper" });
     const folder = NoteStore.createFolder({
       name: nextFolderName(),
       noteIds: [n1.id, n2.id, n3.id],

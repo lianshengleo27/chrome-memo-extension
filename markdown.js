@@ -466,7 +466,7 @@
         lines.push("```");
       } else if (tag === "UL" || tag === "OL") {
         serializeList(child, lines);
-      } else if (tag === "DIV" && hasBlockChild(child)) {
+      } else if ((tag === "DIV" || tag === "P") && hasBlockChild(child)) {
         serializeBlockChildren(child, lines);
       } else {
         // P, DIV (inline only), stray LI

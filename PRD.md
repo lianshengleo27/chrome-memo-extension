@@ -1,6 +1,6 @@
 # Product Requirements Document (PRD) — Quick Sticky Notes
 
-- **Version:** `0.3.0`
+- **Version:** `0.3.1`
 - **Platform:** Chrome & Microsoft Edge (Manifest V3)
 - **Stack:** Vanilla HTML / CSS / JS (zero build step, zero runtime dependencies)
 - **Permissions:** `["storage"]` + `host_permissions: ["https://api.github.com/*"]` (background service worker: `background.js`)

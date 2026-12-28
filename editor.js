@@ -477,7 +477,7 @@
     });
 
     el.addEventListener("input", (e) => {
-      if (e.inputType === "insertText" && e.data === " ") {
+      if (e.inputType === "insertText" && (e.data === " " || e.data === "\u00a0")) {
         tryBlockShortcut(el);
       } else if (
         e.inputType === "insertText" &&

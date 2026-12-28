@@ -85,6 +85,27 @@
       );
     }
 
+    // Real Chromium execCommand("insertUnorderedList") can nest lists directly inside <p>,
+    // which cannot be created via outer innerHTML (the HTML5 parser auto-closes <p>).
+    const nestedListFixtures = [
+      ["ul nested inside p", "<ul><li>item A</li><li>item B</li></ul>", "- item A\n- item B"],
+      ["ol nested inside p", "<ol><li>first</li><li>second</li></ol>", "1. first\n2. second"],
+      ["task list nested inside p", '<ul class="md-tasks"><li data-checked="false">todo</li><li data-checked="true">done</li></ul>', "- [ ] todo\n- [x] done"],
+    ];
+
+    for (const [name, innerListHtml, expected] of nestedListFixtures) {
+      host.innerHTML = "";
+      const p = document.createElement("p");
+      p.innerHTML = innerListHtml;
+      host.appendChild(p);
+      const got = MarkdownLite.htmlToMarkdown(host);
+      log(
+        got === expected,
+        `DOM: ${name}`,
+        got === expected ? "" : `expected: ${JSON.stringify(expected)}\ngot:      ${JSON.stringify(got)}`
+      );
+    }
+
     // deriveTitle check
     const t = MarkdownLite.deriveTitle({ content: "\n## **Hello** _World_" });
     log(t === "Hello World", "deriveTitle strips markers", `got: ${JSON.stringify(t)}`);
